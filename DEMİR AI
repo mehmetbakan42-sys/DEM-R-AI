@@ -1,0 +1,658 @@
+import os
+import re
+import sys
+import json
+import threading
+import importlib.util
+from datetime import datetime
+
+import cv2
+from google import genai
+from google.genai import types
+
+from kivy.app import App
+from kivy.clock import Clock
+from kivy.core.window import Window
+from kivy.metrics import dp
+from kivy.utils import get_color_from_hex
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.button import Button
+from kivy.uix.label import Label
+from kivy.uix.popup import Popup
+from kivy.uix.scrollview import ScrollView
+from kivy.uix.textinput import TextInput
+from kivy.uix.filechooser import FileChooserIconView
+
+# ---------------- AYARLAR ----------------
+API_KEY = "AQ.Ab8RN6L1jZqlQVPo569jD3MYNDFoXZg43iH7v4c3l_-SBzR3kg"
+MODEL_NAME = "gemini-2.5-flash"
+DEVELOPER_NAME = "Mehmet Bakan"
+
+THEMES = {
+    "light": {
+        "root_bg": "#FFFFFF",
+        "sidebar_bg": "#F0F4F9",
+        "fg": "#1F1F1F",
+        "muted_fg": "#444746",
+        "btn_bg": "#E1E5EA",
+        "list_bg": "#FFFFFF",
+        "chat_bg": "#FFFFFF",
+        "input_bg": "#F0F4F9",
+        "entry_bg": "#FFFFFF",
+        "accent": "#1A73E8",
+        "danger_bg": "#FCE8E6",
+        "danger_fg": "#C5221F",
+        "border": "#DCE3EC",
+    },
+    "dark": {
+        "root_bg": "#131314",
+        "sidebar_bg": "#1E1F20",
+        "fg": "#E3E3E3",
+        "muted_fg": "#A8ABB0",
+        "btn_bg": "#2D2F31",
+        "list_bg": "#131314",
+        "chat_bg": "#131314",
+        "input_bg": "#1E1F20",
+        "entry_bg": "#282A2C",
+        "accent": "#8AB4F8",
+        "danger_bg": "#3C1F1E",
+        "danger_fg": "#F28B82",
+        "border": "#3C4043",
+    },
+}
+
+
+class StyledBox(BoxLayout):
+    def __init__(self, bg_color=(1, 1, 1, 1), **kwargs):
+        super().__init__(**kwargs)
+        self.bg_color = bg_color
+        with self.canvas.before:
+            from kivy.graphics import Color, Rectangle
+            self._color = Color(*bg_color)
+            self._rect = Rectangle(pos=self.pos, size=self.size)
+        self.bind(pos=self._update_rect, size=self._update_rect)
+
+    def set_bg(self, rgba):
+        self.bg_color = rgba
+        self._color.rgba = rgba
+
+    def _update_rect(self, *_):
+        self._rect.pos = self.pos
+        self._rect.size = self.size
+
+
+class BozkurtKivyApp(App):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.title = "🐺 BOZKURT"
+
+        resolved_key = os.environ.get("GEMINI_API_KEY") or API_KEY
+        self.client = genai.Client(api_key=resolved_key)
+
+        self.data_dir = None
+        self.memory_file = None
+        self.plugins_dir = None
+        self.temp_dir = None
+
+        self.memory = {"chats": {"default": []}, "facts": [], "theme": "light"}
+        self.theme_name = "light"
+        self.current_chat_id = "default"
+
+        self.attached_file = None
+        self.attached_type = None
+        self.loaded_plugins = {}
+
+    def build(self):
+        # Android / Masaüstü yazılabilir dizinler
+        base_dir = self.user_data_dir if self.user_data_dir else os.getcwd()
+        self.data_dir = base_dir
+        self.memory_file = os.path.join(self.data_dir, "bozkurt_memory.json")
+        self.plugins_dir = os.path.join(self.data_dir, "plugins")
+        self.temp_dir = os.path.join(self.data_dir, "bozkurt_temp")
+
+        os.makedirs(self.plugins_dir, exist_ok=True)
+        os.makedirs(self.temp_dir, exist_ok=True)
+
+        self.memory = self.load_memory()
+        self.theme_name = self.memory.get("theme", "light")
+        if self.theme_name not in THEMES:
+            self.theme_name = "light"
+
+        if self.current_chat_id not in self.memory["chats"]:
+            self.memory["chats"][self.current_chat_id] = []
+
+        self.root_box = StyledBox(orientation="horizontal")
+
+        # Sol Menü
+        self.sidebar = StyledBox(
+            orientation="vertical",
+            size_hint_x=None,
+            width=dp(260),
+            padding=dp(10),
+            spacing=dp(8),
+        )
+
+        self.logo_label = Label(
+            text="🐺 BOZKURT",
+            font_size=sp_safe(22),
+            bold=True,
+            size_hint_y=None,
+            height=dp(44),
+            halign="left",
+            valign="middle",
+        )
+        self.logo_label.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.sidebar.add_widget(self.logo_label)
+
+        self.theme_btn = Button(
+            text="🌙 Koyu Tema",
+            size_hint_y=None,
+            height=dp(38),
+            background_normal="",
+            on_release=lambda *_: self.toggle_theme(),
+        )
+        self.sidebar.add_widget(self.theme_btn)
+
+        self.new_chat_btn = Button(
+            text="+ Yeni sohbet",
+            size_hint_y=None,
+            height=dp(40),
+            background_normal="",
+            on_release=lambda *_: self.new_chat(),
+        )
+        self.sidebar.add_widget(self.new_chat_btn)
+
+        self.plugins_title = Label(
+            text="Yüklü Özellikler (Plugins)",
+            size_hint_y=None,
+            height=dp(24),
+            halign="left",
+        )
+        self.plugins_title.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.sidebar.add_widget(self.plugins_title)
+
+        self.plugins_scroll = ScrollView(size_hint_y=None, height=dp(130))
+        self.plugins_list_box = StyledBox(orientation="vertical", size_hint_y=None, spacing=dp(4), padding=dp(4))
+        self.plugins_list_box.bind(minimum_height=self.plugins_list_box.setter("height"))
+        self.plugins_scroll.add_widget(self.plugins_list_box)
+        self.sidebar.add_widget(self.plugins_scroll)
+
+        self.history_title = Label(
+            text="Sohbet Geçmişi",
+            size_hint_y=None,
+            height=dp(24),
+            halign="left",
+        )
+        self.history_title.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.sidebar.add_widget(self.history_title)
+
+        self.history_scroll = ScrollView(size_hint_y=1)
+        self.history_list_box = StyledBox(orientation="vertical", size_hint_y=None, spacing=dp(4), padding=dp(4))
+        self.history_list_box.bind(minimum_height=self.history_list_box.setter("height"))
+        self.history_scroll.add_widget(self.history_list_box)
+        self.sidebar.add_widget(self.history_scroll)
+
+        self.clear_btn = Button(
+            text="Aktif Sohbeti Temizle",
+            size_hint_y=None,
+            height=dp(40),
+            background_normal="",
+            on_release=lambda *_: self.clear_chat(),
+        )
+        self.sidebar.add_widget(self.clear_btn)
+
+        # Ana Sohbet Alanı
+        self.chat_area = StyledBox(orientation="vertical", padding=dp(16), spacing=dp(10))
+
+        self.header_label = Label(
+            text=f"🐺 BOZKURT | Geliştirici: {DEVELOPER_NAME}",
+            size_hint_y=None,
+            height=dp(36),
+            bold=True,
+        )
+        self.chat_area.add_widget(self.header_label)
+
+        self.chat_display = TextInput(
+            text="",
+            readonly=True,
+            multiline=True,
+            background_normal="",
+            padding=[dp(14), dp(14)],
+            font_size=sp_safe(15),
+        )
+        self.chat_area.add_widget(self.chat_display)
+
+        # Alt Giriş Kutusu
+        self.input_box = StyledBox(
+            orientation="vertical",
+            size_hint_y=None,
+            height=dp(88),
+            padding=dp(10),
+            spacing=dp(4),
+        )
+
+        input_row = BoxLayout(orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(46))
+
+        self.attach_btn = Button(
+            text="+",
+            size_hint_x=None,
+            width=dp(46),
+            background_normal="",
+            on_release=lambda *_: self.open_file_chooser(),
+        )
+        input_row.add_widget(self.attach_btn)
+
+        self.user_input = TextInput(
+            hint_text="BOZKURT'a yaz, /run plugin_adi arg veya özellik iste...",
+            multiline=False,
+            background_normal="",
+            padding=[dp(10), dp(12)],
+            font_size=sp_safe(15),
+        )
+        self.user_input.bind(on_text_validate=lambda *_: self.send_message())
+        input_row.add_widget(self.user_input)
+
+        self.send_btn = Button(
+            text="Gönder ↑",
+            size_hint_x=None,
+            width=dp(105),
+            background_normal="",
+            on_release=lambda *_: self.send_message(),
+        )
+        input_row.add_widget(self.send_btn)
+
+        self.input_box.add_widget(input_row)
+
+        self.file_status = Label(
+            text="",
+            size_hint_y=None,
+            height=dp(20),
+            halign="left",
+            font_size=sp_safe(12),
+        )
+        self.file_status.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.input_box.add_widget(self.file_status)
+
+        self.chat_area.add_widget(self.input_box)
+
+        self.root_box.add_widget(self.sidebar)
+        self.root_box.add_widget(self.chat_area)
+
+        self.apply_theme()
+        self.load_all_plugins()
+        self.refresh_history_list()
+        self.refresh_chat_display()
+        return self.root_box
+
+    # ---------------- TEMA ----------------
+    def apply_theme(self):
+        t = THEMES[self.theme_name]
+        Window.clearcolor = get_color_from_hex(t["root_bg"])
+
+        self.root_box.set_bg(get_color_from_hex(t["root_bg"]))
+        self.sidebar.set_bg(get_color_from_hex(t["sidebar_bg"]))
+        self.chat_area.set_bg(get_color_from_hex(t["chat_bg"]))
+        self.input_box.set_bg(get_color_from_hex(t["input_bg"]))
+        self.plugins_list_box.set_bg(get_color_from_hex(t["list_bg"]))
+        self.history_list_box.set_bg(get_color_from_hex(t["list_bg"]))
+
+        fg = get_color_from_hex(t["fg"])
+        muted = get_color_from_hex(t["muted_fg"])
+        btn_bg = get_color_from_hex(t["btn_bg"])
+        accent = get_color_from_hex(t["accent"])
+        danger_bg = get_color_from_hex(t["danger_bg"])
+        danger_fg = get_color_from_hex(t["danger_fg"])
+
+        for lbl in (self.logo_label, self.header_label):
+            lbl.color = fg
+        for lbl in (self.plugins_title, self.history_title):
+            lbl.color = muted
+        self.file_status.color = accent
+
+        self.theme_btn.text = "☀️ Açık Tema" if self.theme_name == "dark" else "🌙 Koyu Tema"
+        for btn in (self.theme_btn, self.new_chat_btn, self.attach_btn):
+            btn.background_color = btn_bg
+            btn.color = fg
+
+        self.clear_btn.background_color = danger_bg
+        self.clear_btn.color = danger_fg
+
+        self.send_btn.background_color = accent
+        self.send_btn.color = get_color_from_hex("#FFFFFF" if self.theme_name == "light" else "#131314")
+
+        self.chat_display.background_color = get_color_from_hex(t["chat_bg"])
+        self.chat_display.foreground_color = fg
+        self.user_input.background_color = get_color_from_hex(t["entry_bg"])
+        self.user_input.foreground_color = fg
+        self.user_input.hint_text_color = muted
+
+        self.refresh_plugins_ui()
+        self.refresh_history_list()
+
+    def toggle_theme(self):
+        self.theme_name = "dark" if self.theme_name == "light" else "light"
+        self.memory["theme"] = self.theme_name
+        self.save_memory()
+        self.apply_theme()
+
+    # ---------------- KALICI HAFIZA ----------------
+    def load_memory(self):
+        default_facts = [f"Geliştirici: {DEVELOPER_NAME}"]
+        if os.path.exists(self.memory_file):
+            with open(self.memory_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                data.setdefault("chats", {"default": []})
+                data.setdefault("facts", [])
+                data.setdefault("theme", "light")
+                for fact in default_facts:
+                    if fact not in data["facts"]:
+                        data["facts"].append(fact)
+                return data
+        return {"chats": {"default": []}, "facts": default_facts, "theme": "light"}
+
+    def save_memory(self):
+        with open(self.memory_file, "w", encoding="utf-8") as f:
+            json.dump(self.memory, f, ensure_ascii=False, indent=4)
+
+    def refresh_history_list(self):
+        self.history_list_box.clear_widgets()
+        t = THEMES[self.theme_name]
+        for cid in reversed(list(self.memory["chats"].keys())):
+            prefix = "▶ " if cid == self.current_chat_id else "  "
+            btn = Button(
+                text=f"{prefix}{cid}",
+                size_hint_y=None,
+                height=dp(34),
+                background_normal="",
+                background_color=get_color_from_hex(t["btn_bg"] if cid == self.current_chat_id else t["list_bg"]),
+                color=get_color_from_hex(t["fg"]),
+                on_release=lambda _, c=cid: self.switch_chat(c),
+            )
+            self.history_list_box.add_widget(btn)
+
+    def switch_chat(self, cid):
+        self.current_chat_id = cid
+        self.refresh_history_list()
+        self.refresh_chat_display()
+
+    def new_chat(self):
+        cid = f"sohbet_{datetime.now().strftime('%H%M%S')}"
+        self.memory["chats"][cid] = []
+        self.current_chat_id = cid
+        self.save_memory()
+        self.refresh_history_list()
+        self.refresh_chat_display()
+
+    def clear_chat(self):
+        self.memory["chats"][self.current_chat_id] = []
+        self.save_memory()
+        self.refresh_chat_display()
+
+    def extract_and_store_facts(self, text):
+        patterns = [
+            r"(?:hatırla|kaydet|unutma)\s*:\s*(.+)",
+            r"(?:benim adım|adım)\s+([^\n.]+)",
+        ]
+        added = False
+        for pat in patterns:
+            for m in re.findall(pat, text, flags=re.IGNORECASE):
+                fact = m.strip()
+                if fact and fact not in self.memory["facts"]:
+                    self.memory["facts"].append(fact)
+                    added = True
+        if added:
+            self.save_memory()
+
+    # ---------------- DOSYA / GÖRSEL / VİDEO ----------------
+    def open_file_chooser(self):
+        chooser = FileChooserIconView(path=os.path.expanduser("~"))
+        content = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(8))
+        content.add_widget(chooser)
+
+        btns = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        popup = Popup(title="Dosya Seç", content=content, size_hint=(0.85, 0.85))
+
+        def pick(*_):
+            if chooser.selection:
+                self.set_attached_file(chooser.selection[0])
+            popup.dismiss()
+
+        btns.add_widget(Button(text="İptal", on_release=popup.dismiss))
+        btns.add_widget(Button(text="Seç", on_release=pick))
+        content.add_widget(btns)
+        popup.open()
+
+    def set_attached_file(self, path):
+        ext = os.path.splitext(path)[1].lower()
+        self.attached_file = path
+        if ext in [".png", ".jpg", ".jpeg", ".webp"]:
+            self.attached_type = "image"
+            self.file_status.text = f"🖼️ Görsel: {os.path.basename(path)}"
+        elif ext in [".mp4", ".avi", ".mov", ".mkv"]:
+            self.attached_type = "video"
+            self.file_status.text = f"🎬 Video: {os.path.basename(path)}"
+        else:
+            self.attached_type = "file"
+            self.file_status.text = f"📄 Dosya: {os.path.basename(path)}"
+
+    def extract_video_frames(self, video_path, max_frames=6):
+        cap = cv2.VideoCapture(video_path)
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+        step = max(1, total // max_frames)
+        frames = []
+        idx = 0
+        saved = 0
+        while cap.isOpened() and saved < max_frames:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if idx % step == 0:
+                out_path = os.path.join(self.temp_dir, f"frame_{saved}.jpg")
+                cv2.imwrite(out_path, frame)
+                frames.append(out_path)
+                saved += 1
+            idx += 1
+        cap.release()
+        return frames
+
+    # ---------------- PLUGIN SİSTEMİ ----------------
+    def load_all_plugins(self):
+        self.loaded_plugins.clear()
+        for filename in sorted(os.listdir(self.plugins_dir)):
+            if filename.endswith(".py") and not filename.startswith("_"):
+                name = filename[:-3]
+                path = os.path.join(self.plugins_dir, filename)
+                try:
+                    spec = importlib.util.spec_from_file_location(f"bozkurt_plugin_{name}", path)
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[f"bozkurt_plugin_{name}"] = module
+                    spec.loader.exec_module(module)
+                    self.loaded_plugins[name] = module
+                except Exception as e:
+                    print(f"[BOZKURT PLUGIN HATA] {filename}: {e}", flush=True)
+        self.refresh_plugins_ui()
+
+    def refresh_plugins_ui(self):
+        self.plugins_list_box.clear_widgets()
+        t = THEMES[self.theme_name]
+        if not self.loaded_plugins:
+            lbl = Label(text="Henüz plugin yok.", size_hint_y=None, height=dp(30), color=get_color_from_hex(t["muted_fg"]))
+            self.plugins_list_box.add_widget(lbl)
+            return
+        for name in sorted(self.loaded_plugins.keys()):
+            btn = Button(
+                text=f"▶ {name}",
+                size_hint_y=None,
+                height=dp(34),
+                background_normal="",
+                background_color=get_color_from_hex(t["btn_bg"]),
+                color=get_color_from_hex(t["fg"]),
+                on_release=lambda _, n=name: self.append_to_chat(f"\n[🐺 PLUGIN :: {n}]\n{self.execute_plugin(n, '')}\n"),
+            )
+            self.plugins_list_box.add_widget(btn)
+
+    def execute_plugin(self, name, arg=""):
+        module = self.loaded_plugins.get(name)
+        if not module:
+            return f"[HATA] '{name}' plugin'i bulunamadı."
+        if not hasattr(module, "run"):
+            return f"[HATA] '{name}' içinde run(arg) fonksiyonu yok."
+        try:
+            return str(module.run(arg))
+        except Exception as e:
+            return f"[HATA] '{name}' çalışırken hata: {e}"
+
+    def save_and_load_plugins(self, text):
+        matches = re.findall(r"```plugin:([a-zA-Z0-9_-]+)\n(.*?)```", text, flags=re.DOTALL)
+        if not matches:
+            return
+        for raw_name, code in matches:
+            name = raw_name.strip().replace(".py", "")
+            path = os.path.join(self.plugins_dir, f"{name}.py")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(code.strip() + "\n")
+            msg = f"\n[🐺 BOZKURT SİSTEM] Yeni özellik eklendi: {path}\n"
+            self.append_to_chat(msg)
+            print(f"\n[BOZKURT YENİ KOD -> {path}]\n{code.strip()}\n", flush=True)
+        self.load_all_plugins()
+
+    def run_plugin_calls(self, text):
+        calls = re.findall(r"\[RUN:([a-zA-Z0-9_-]+)\|([^\]]*)\]", text)
+        for name, arg in calls:
+            out = self.execute_plugin(name.strip(), arg.strip())
+            msg = f"\n[🐺 PLUGIN ÇIKTISI :: {name}]\n{out}\n"
+            self.append_to_chat(msg)
+            print(msg, flush=True)
+
+    # ---------------- SOHBET VE SPONTANE AKIŞ ----------------
+    def refresh_chat_display(self):
+        lines = []
+        for m in self.memory["chats"][self.current_chat_id]:
+            role = "Sen" if m["role"] == "user" else "🐺 BOZKURT"
+            lines.append(f"\n{role}:\n{m['content']}\n")
+        self.chat_display.text = "".join(lines)
+
+    def append_to_chat(self, text):
+        self.chat_display.text += text
+
+    def send_message(self):
+        text = self.user_input.text.strip()
+        if not text and not self.attached_file:
+            return
+        self.user_input.text = ""
+
+        if text.startswith("/run "):
+            parts = text[5:].strip().split(" ", 1)
+            name = parts[0] if parts else ""
+            arg = parts[1] if len(parts) > 1 else ""
+            out = self.execute_plugin(name, arg)
+            self.append_to_chat(f"\nSen: {text}\n🐺 BOZKURT [Plugin]:\n{out}\n")
+            print(f"\n[BOZKURT /run {name}] {out}\n", flush=True)
+            return
+
+        self.extract_and_store_facts(text)
+
+        prompt_parts = []
+        display_msg = text or "Dosyayı analiz et."
+
+        if self.attached_file:
+            fname = os.path.basename(self.attached_file)
+            if self.attached_type == "image":
+                with open(self.attached_file, "rb") as f:
+                    img_bytes = f.read()
+                ext = os.path.splitext(self.attached_file)[1].lower().lstrip(".")
+                mime = "image/jpeg" if ext in ["jpg", "jpeg"] else f"image/{ext}"
+                prompt_parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
+                display_msg = f"[Görsel: {fname}]\n{text}".strip()
+            elif self.attached_type == "video":
+                frames = self.extract_video_frames(self.attached_file, max_frames=6)
+                for fp in frames:
+                    with open(fp, "rb") as f:
+                        prompt_parts.append(types.Part.from_bytes(data=f.read(), mime_type="image/jpeg"))
+                display_msg = f"[Video: {fname} ({len(frames)} kare)]\n{text}".strip()
+            else:
+                ext = os.path.splitext(self.attached_file)[1].lower()
+                if ext == ".pdf":
+                    with open(self.attached_file, "rb") as f:
+                        prompt_parts.append(types.Part.from_bytes(data=f.read(), mime_type="application/pdf"))
+                    display_msg = f"[PDF: {fname}]\n{text}".strip()
+                else:
+                    with open(self.attached_file, "r", encoding="utf-8", errors="ignore") as f:
+                        content = f.read()[:12000]
+                    display_msg = f"[Dosya: {fname}]\n{content}\n\nİstek: {text}".strip()
+
+            self.attached_file = None
+            self.attached_type = None
+            self.file_status.text = ""
+
+        prompt_parts.append(display_msg)
+
+        self.append_to_chat(f"\nSen:\n{display_msg}\n\n🐺 BOZKURT:\n")
+        print(f"\n[BOZKURT AKIŞ] {display_msg}\n", flush=True)
+
+        self.memory["chats"][self.current_chat_id].append({"role": "user", "content": display_msg})
+        self.save_memory()
+
+        threading.Thread(target=self.stream_response, args=(prompt_parts,), daemon=True).start()
+
+    def stream_response(self, prompt_parts):
+        facts_text = "\n".join(f"- {f}" for f in self.memory["facts"][-30:])
+        plugins_text = ", ".join(self.loaded_plugins.keys()) or "Yok"
+
+        history_lines = []
+        for m in self.memory["chats"][self.current_chat_id][-12:-1]:
+            who = "Kullanıcı" if m["role"] == "user" else "BOZKURT"
+            history_lines.append(f"{who}: {m['content']}")
+        history_block = "\n".join(history_lines)
+
+        system_instruction = (
+            f"Sen BOZKURT adında, geliştiricisi {DEVELOPER_NAME} olan otonom AI asistanısın. "
+            f"Geliştiricin sorulduğunda her zaman {DEVELOPER_NAME} de. "
+            f"Yüklü pluginler: {plugins_text}. "
+            f"Kalıcı hafıza:\n{facts_text}\n\n"
+            "Kendine yeni özellik eklemen istenirse şu blokla Python kodu yaz (mutlaka def run(arg: str) -> str tanımla):\n"
+            "```plugin:ozellik_adi\ndef run(arg: str) -> str:\n    return arg\n```\n"
+            "Yüklü plugin çalıştırmak istersen [RUN:plugin_adi|arguman] kullan."
+        )
+
+        contents = []
+        if history_block:
+            contents.append(f"Önceki konuşma:\n{history_block}")
+        contents.extend(prompt_parts)
+
+        full_response = ""
+        try:
+            stream = self.client.models.generate_content_stream(
+                model=MODEL_NAME,
+                contents=contents,
+                config=types.GenerateContentConfig(system_instruction=system_instruction),
+            )
+            for chunk in stream:
+                token = chunk.text or ""
+                if not token:
+                    continue
+                full_response += token
+                Clock.schedule_once(lambda _, t=token: self.append_to_chat(t), 0)
+                print(token, end="", flush=True)
+            print("\n", flush=True)
+
+            self.memory["chats"][self.current_chat_id].append(
+                {"role": "assistant", "content": full_response}
+            )
+            self.save_memory()
+
+            Clock.schedule_once(lambda _: self.save_and_load_plugins(full_response), 0)
+            Clock.schedule_once(lambda _: self.run_plugin_calls(full_response), 0)
+
+        except Exception as e:
+            err = f"\n[BOZKURT Bağlantı Hatası]: {e}\n"
+            Clock.schedule_once(lambda _, msg=err: self.append_to_chat(msg), 0)
+            print(err, flush=True)
+
+
+def sp_safe(val):
+    return dp(val)
+
+
+if __name__ == "__main__":
+    BozkurtKivyApp().run()
